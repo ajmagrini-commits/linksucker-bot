@@ -1,0 +1,17 @@
+venv/
+.venv/
+env
+.env
+.env.*
+owner.json
+bot.log
+*.log
+bot.pid
+heartbeat
+heartbeat.tmp
+supervisor.lock
+tmp/
+cookies.txt
+__pycache__/
+*.pyc
+.cache/
