@@ -553,6 +553,33 @@ async def post_init(app: Application) -> None:
     )
 
 
+async def _log_webhook_info(app: Application, label: str) -> None:
+    try:
+        info = await app.bot.get_webhook_info()
+        host = urlparse(info.url).netloc if info.url else ""
+        log.info(
+            "Webhook %s: url_set=%s host=%s pending=%s last_error=%s last_error_date=%s",
+            label,
+            bool(info.url),
+            host or "-",
+            info.pending_update_count,
+            (info.last_error_message or "-")[:200],
+            info.last_error_date.isoformat() if info.last_error_date else "-",
+        )
+    except Exception as exc:
+        log.warning("getWebhookInfo (%s) falló: %s", label, describe_error(exc))
+
+
+async def webhook_post_init(app: Application) -> None:
+    await _log_webhook_info(app, "antes")
+
+    async def _after() -> None:
+        await asyncio.sleep(5)
+        await _log_webhook_info(app, "despues")
+
+    asyncio.create_task(_after(), name="webhook-diag")
+
+
 async def post_shutdown(app: Application) -> None:
     task = app.bot_data.get("_heartbeat_task")
     if task is None:
@@ -575,6 +602,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.message is None:
         return
     owner = load_owner()
+    log.info(
+        "cmd_start recibido: chat_id=%s owner_set=%s owner_match=%s",
+        update.effective_chat.id,
+        owner is not None,
+        owner == update.effective_chat.id if owner is not None else False,
+    )
     if owner is None:
         username = update.effective_user.username if update.effective_user else None
         save_owner(update.effective_chat.id, username)
@@ -1302,6 +1335,8 @@ def _build_application(token: str, *, with_heartbeat: bool) -> Application:
     )
     if with_heartbeat:
         builder = builder.post_init(post_init).post_shutdown(post_shutdown)
+    else:
+        builder = builder.post_init(webhook_post_init)
     app = builder.build()
     app.add_error_handler(on_error)
     app.add_handler(TypeHandler(Update, dedupe_update), group=-1)
