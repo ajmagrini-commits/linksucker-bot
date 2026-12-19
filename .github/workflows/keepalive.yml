@@ -1,0 +1,18 @@
+name: Keepalive Render
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: keepalive-render
+  cancel-in-progress: true
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping /health en Render
+        run: curl -fsS --max-time 45 https://linksucker-bot.onrender.com/health
