@@ -1,7 +1,7 @@
 # Bot de descargas (uso personal)
 
-Bot de Telegram que recibe un enlace de Instagram, TikTok, Facebook, X (Twitter)
-o Pinterest, envía el video o las fotos, y en los videos ofrece el audio en MP3.
+Bot de Telegram que recibe un enlace de Instagram, TikTok, Facebook, X (Twitter),
+Pinterest o YouTube, envía el video o las fotos, y en los videos ofrece el audio en MP3.
 
 ## Uso
 1. En Telegram, abra el bot y envíe `/start` (la primera persona que lo haga queda como dueño; el resto es ignorado).
@@ -40,3 +40,12 @@ Plan gratis, sin tarjeta. El servicio se duerme a los 15 minutos sin uso; el pri
 4. No ejecute `setWebhook` a mano. Al arrancar, el bot registra el webhook solo.
 
 Límites en Render: 512 MB de RAM (un video grande puede quedarse sin memoria), disco temporal, y el tope de 50 MB de Telegram para bots. Si un mes se acaba el tráfico gratis, el servicio se suspende hasta el mes siguiente. Cookies opcionales: monte un `cookies.txt` o defina `COOKIES_PATH` si alguna red lo exige.
+
+En el plan gratis de Render no hace falta montar archivos: puede pegar el contenido de un `cookies.txt` (formato Netscape) codificado en base64 en una variable de entorno. Se guarda en un archivo temporal con permisos 600 al arrancar.
+- `COOKIES_B64`: cookies para todas las redes.
+- `INSTAGRAM_COOKIES_B64`: solo Instagram (tiene prioridad sobre `COOKIES_B64`).
+- `YOUTUBE_COOKIES_B64`: solo YouTube (tiene prioridad sobre `COOKIES_B64`).
+
+Si no hay variable en base64, se usa `COOKIES_PATH` o `cookies.txt` como antes. Para codificar: `base64 -w0 cookies.txt`.
+
+Instagram: si `gallery-dl` responde 401, se prueba `yt-dlp`; las fotos y carruseles públicos se obtienen después de la página pública, sin cookies. YouTube: se prefiere MP4 (H.264 + AAC) por debajo de unos 48 MB. Algunos videos de YouTube pueden pedir verificación anti-bot desde servidores; en ese caso ayudan las cookies de YouTube.

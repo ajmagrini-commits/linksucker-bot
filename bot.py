@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import html
 import json
 import logging
 import os
@@ -11,7 +14,10 @@ import signal
 import re
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
@@ -71,7 +77,10 @@ SUPPORTED_HOSTS = (
     "t.co",
     "pinterest.com",
     "pin.it",
+    "youtube.com",
+    "youtu.be",
 )
+SUPPORTED_TEXT = "Instagram, TikTok, Facebook, X, Pinterest o YouTube"
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".m4v", ".gif"}
 PHOTO_MAX_BYTES = 10 * 1024 * 1024
@@ -97,6 +106,27 @@ FORMAT_TRIES = (
         "b[height<=480]"
     ),
     "wv*+ba/w",
+)
+
+# YouTube: preferir H.264 + AAC en MP4 (compatible con Telegram) por debajo de ~48 MB.
+YOUTUBE_FORMAT_TRIES = (
+    (
+        "bv*[vcodec^=avc1][filesize<48M]+ba[acodec^=mp4a]/"
+        "b[vcodec^=avc1][filesize<48M]/"
+        "bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/"
+        "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b"
+    ),
+    (
+        "bv*[vcodec^=avc1][height<=720]+ba[acodec^=mp4a]/"
+        "b[height<=720]/"
+        "bv*[height<=720]+ba/b"
+    ),
+    (
+        "bv*[height<=480]+ba[acodec^=mp4a]/"
+        "bv*[height<=480]+ba/"
+        "b[height<=480]/b"
+    ),
+    "wv*[height<=360]+wa/wv*+wa/w",
 )
 
 # id corto -> {url, title, chat_id, ts}
@@ -192,8 +222,38 @@ def extract_url(text: str | None) -> str | None:
     return None
 
 
+def sanitize_error(err: BaseException | str, limit: int = 300) -> str:
+    """Mensaje de error sin URLs, cookies ni tokens, recortado para el registro."""
+    msg = " ".join(str(err).split())
+    msg = _SECRET_KV_RE.sub(lambda m: m.group(1) + "=<oculto>", msg)
+    msg = _URL_ANY_RE.sub("<url>", msg)
+    msg = _LONG_TOKEN_RE.sub("<oculto>", msg)
+    if len(msg) > limit:
+        msg = msg[:limit] + "…"
+    return msg
+
+
+def describe_error(err: BaseException) -> str:
+    return f"{type(err).__name__}: {sanitize_error(err)}"
+
+
+_URL_ANY_RE = re.compile(r"(?:https?://|www\.)[^\s'\"<>]+", re.I)
+_SECRET_KV_RE = re.compile(
+    r"\b(cookie|cookies|set-cookie|sessionid|csrftoken|ds_user_id|authorization|"
+    r"token|sid|sapisid|hsid|ssid|apisid|login_info|visitor_info1_live|po_token)"
+    r"\s*[=:]\s*[^\s;]+",
+    re.I,
+)
+_LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_\-]{40,}\b")
+
+
 def human_error(err: BaseException | str) -> str:
     e = str(err).lower()
+    if "not a bot" in e or "confirm you’re not" in e or "confirm you're not" in e:
+        return (
+            "YouTube pidió verificar que no soy un bot. "
+            "Intente más tarde o con otro enlace."
+        )
     private_hints = (
         "private",
         "login required",
@@ -239,7 +299,85 @@ def human_error(err: BaseException | str) -> str:
     return "No pude descargar ese enlace. Intente con otro o más tarde."
 
 
-def ytdlp_opts(outtmpl: str) -> dict:
+def is_youtube(url: str) -> bool:
+    host = host_of(url)
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+
+
+def is_instagram(url: str) -> bool:
+    host = host_of(url)
+    return any(host == d or host.endswith("." + d) for d in ("instagram.com", "instagr.am"))
+
+
+# Cookies: COOKIES_PATH (archivo, p. ej. secreto montado) sigue funcionando.
+# Además, en Render gratis se pueden pegar cookies en base64 en variables de entorno:
+# COOKIES_B64 (todas las redes), INSTAGRAM_COOKIES_B64 y YOUTUBE_COOKIES_B64.
+_COOKIE_ENV_FILES: dict[str, Path] = {}
+_COOKIES_PREPARED = False
+
+
+def _decode_cookies_b64(raw: str) -> bytes | None:
+    compact = "".join(raw.split())
+    if not compact:
+        return None
+    try:
+        data = base64.b64decode(compact + "=" * (-len(compact) % 4), validate=True)
+    except (binascii.Error, ValueError):
+        try:
+            data = base64.urlsafe_b64decode(compact + "=" * (-len(compact) % 4))
+        except (binascii.Error, ValueError):
+            return None
+    if b"\t" not in data and b"Netscape" not in data:
+        return None
+    return data
+
+
+def prepare_cookie_env() -> None:
+    """Decodifica las cookies en base64 a archivos temporales con permisos 0600."""
+    global _COOKIES_PREPARED
+    _COOKIES_PREPARED = True
+    for name in ("COOKIES_B64", "INSTAGRAM_COOKIES_B64", "YOUTUBE_COOKIES_B64"):
+        raw = os.environ.get(name, "")
+        if not raw.strip():
+            _COOKIE_ENV_FILES.pop(name, None)
+            continue
+        data = _decode_cookies_b64(raw)
+        if data is None:
+            log.warning("%s no es base64 de un cookies.txt válido; se ignora", name)
+            _COOKIE_ENV_FILES.pop(name, None)
+            continue
+        try:
+            fd, path = tempfile.mkstemp(prefix="cookies-", suffix=".txt")
+            with os.fdopen(fd, "wb") as fh:
+                os.fchmod(fh.fileno(), 0o600)
+                fh.write(data)
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            log.warning("No pude guardar las cookies de %s: %s", name, type(exc).__name__)
+            continue
+        _COOKIE_ENV_FILES[name] = Path(path)
+        log.info("Cookies cargadas desde %s", name)
+
+
+def cookies_for(url: str | None) -> Path | None:
+    if not _COOKIES_PREPARED:
+        prepare_cookie_env()
+    order: list[str] = []
+    if url and is_instagram(url):
+        order.append("INSTAGRAM_COOKIES_B64")
+    elif url and is_youtube(url):
+        order.append("YOUTUBE_COOKIES_B64")
+    order.append("COOKIES_B64")
+    for name in order:
+        path = _COOKIE_ENV_FILES.get(name)
+        if path is not None and path.is_file() and path.stat().st_size > 0:
+            return path
+    if COOKIES_PATH.is_file() and COOKIES_PATH.stat().st_size > 0:
+        return COOKIES_PATH
+    return None
+
+
+def ytdlp_opts(outtmpl: str, url: str | None = None) -> dict:
     opts: dict = {
         "outtmpl": outtmpl,
         "noplaylist": True,
@@ -254,8 +392,15 @@ def ytdlp_opts(outtmpl: str) -> dict:
         "no_color": True,
         "overwrites": True,
     }
-    if COOKIES_PATH.is_file() and COOKIES_PATH.stat().st_size > 0:
-        opts["cookiefile"] = str(COOKIES_PATH)
+    cookie = cookies_for(url)
+    if cookie is not None:
+        opts["cookiefile"] = str(cookie)
+    if url and is_youtube(url):
+        # Sin cookies, YouTube a veces rechaza los clientes por defecto desde IP de
+        # centro de datos; web_embedded y mweb sí entregaron formatos en las pruebas.
+        opts["extractor_args"] = {
+            "youtube": {"player_client": ["default", "web_embedded", "mweb"]}
+        }
     return opts
 
 
@@ -272,10 +417,10 @@ def download_video(url: str, dest_dir: Path) -> tuple[Path, str]:
     too_big = False
     title = "video"
 
-    for fmt in FORMAT_TRIES:
+    for fmt in (YOUTUBE_FORMAT_TRIES if is_youtube(url) else FORMAT_TRIES):
         for leftover in dest_dir.iterdir():
             leftover.unlink(missing_ok=True)
-        opts = ytdlp_opts(str(dest_dir / "%(id)s.%(ext)s"))
+        opts = ytdlp_opts(str(dest_dir / "%(id)s.%(ext)s"), url)
         opts["format"] = fmt
         opts["merge_output_format"] = "mp4"
         try:
@@ -321,7 +466,7 @@ def download_video(url: str, dest_dir: Path) -> tuple[Path, str]:
 
 def download_audio(url: str, dest_dir: Path) -> tuple[Path, str]:
     dest_dir.mkdir(parents=True, exist_ok=True)
-    opts = ytdlp_opts(str(dest_dir / "%(id)s.%(ext)s"))
+    opts = ytdlp_opts(str(dest_dir / "%(id)s.%(ext)s"), url)
     opts["format"] = "bestaudio/best"
     opts["postprocessors"] = [
         {
@@ -420,7 +565,7 @@ async def post_shutdown(app: Application) -> None:
 
 
 START_TEXT = (
-    "Hola. Envíeme un enlace de Instagram, TikTok, Facebook, X o Pinterest "
+    "Hola. Envíeme un enlace de Instagram, TikTok, Facebook, X, Pinterest o YouTube "
     "y le mando el video o las fotos. Si es un video, después puede pedir "
     "el audio en MP3 con el botón que aparece."
 )
@@ -452,7 +597,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if text.startswith("/"):
             return
         await update.message.reply_text(
-            "No vi un enlace de Instagram, TikTok, Facebook, X o Pinterest. "
+            "No vi un enlace de Instagram, TikTok, Facebook, X, Pinterest o YouTube. "
             "Péguemelo en un mensaje."
         )
         return
@@ -507,8 +652,9 @@ def download_with_gallery_dl(url: str, dest_dir: Path) -> list[Path]:
         "--no-input",
         "--no-colors",
     ]
-    if COOKIES_PATH.is_file() and COOKIES_PATH.stat().st_size > 0:
-        cmd.extend(["-C", str(COOKIES_PATH)])
+    cookie = cookies_for(url)
+    if cookie is not None:
+        cmd.extend(["-C", str(cookie)])
     cmd.append(url)
     try:
         proc = subprocess.run(
@@ -529,16 +675,187 @@ def download_with_gallery_dl(url: str, dest_dir: Path) -> list[Path]:
     raise RuntimeError(err or "no se descargaron archivos")
 
 
+IG_PAGE_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+IG_SHORTCODE_RE = re.compile(
+    r"^/(?:[A-Za-z0-9_.]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]{5,64})(?:/|$)"
+)
+IG_PAGE_MAX_BYTES = 8 * 1024 * 1024
+IG_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+IG_HTTP_TIMEOUT = 25
+_IG_JSON_RE = re.compile(
+    r'<script type="application/json"[^>]*>(.*?)</script>', re.S
+)
+
+
+def instagram_shortcode(url: str) -> str | None:
+    """Shortcode de una publicación/reel de Instagram; None si la URL no es válida."""
+    try:
+        parts = urlparse(url)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not is_instagram(url):
+        return None
+    m = IG_SHORTCODE_RE.match(parts.path or "")
+    return m.group(1) if m else None
+
+
+def _host_allowed(host: str | None, suffixes: tuple[str, ...]) -> bool:
+    host = (host or "").lower().rstrip(".")
+    return any(host == s or host.endswith("." + s) for s in suffixes)
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, suffixes: tuple[str, ...]) -> None:
+        super().__init__()
+        self.suffixes = suffixes
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        parts = urlparse(newurl)
+        if parts.scheme != "https" or not _host_allowed(parts.hostname, self.suffixes):
+            raise urllib.error.URLError("redirección a un destino no permitido")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _safe_fetch(url: str, suffixes: tuple[str, ...], max_bytes: int) -> bytes:
+    parts = urlparse(url)
+    if parts.scheme != "https" or not _host_allowed(parts.hostname, suffixes):
+        raise RuntimeError("URL no permitida")
+    opener = urllib.request.build_opener(_SafeRedirect(suffixes))
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": IG_PAGE_UA,
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    with opener.open(req, timeout=IG_HTTP_TIMEOUT) as resp:
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise RuntimeError("la respuesta es demasiado grande")
+    return data
+
+
+def _walk_dicts(obj):  # noqa: ANN001, ANN202
+    if isinstance(obj, dict):
+        yield obj
+        for v in obj.values():
+            yield from _walk_dicts(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _walk_dicts(v)
+
+
+def _find_ig_media(page: str, shortcode: str) -> dict | None:
+    for m in _IG_JSON_RE.finditer(page):
+        try:
+            blob = json.loads(m.group(1))
+        except ValueError:
+            continue
+        for d in _walk_dicts(blob):
+            if d.get("code") == shortcode and (
+                "carousel_media" in d or "image_versions2" in d or "video_versions" in d
+            ):
+                return d
+    return None
+
+
+def _stp_rank(url: str) -> tuple[int, int, int]:
+    """Menor es mejor: sin recorte y sin reducción de tamaño primero."""
+    m = re.search(r"[?&]stp=([^&]*)", url)
+    stp = m.group(1) if m else ""
+    cropped = 1 if re.search(r"(^|_)c\d", stp) else 0
+    sm = re.search(r"[ps](\d+)x(\d+)", stp)
+    if not sm:
+        return cropped, 0, 0
+    # Con reducción: después de las versiones sin reducir; entre ellas, la mayor.
+    return cropped, 1, -(int(sm.group(1)) * int(sm.group(2)))
+
+
+def _best_ig_image(node: dict) -> str | None:
+    cands = (node.get("image_versions2") or {}).get("candidates") or []
+    urls = [c.get("url") for c in cands if isinstance(c, dict) and c.get("url")]
+    if urls:
+        return sorted(urls, key=_stp_rank)[0]
+    return node.get("display_uri") or None
+
+
+def _best_ig_video(node: dict) -> str | None:
+    versions = [v for v in (node.get("video_versions") or []) if isinstance(v, dict) and v.get("url")]
+    if not versions:
+        return None
+    versions.sort(key=lambda v: v.get("type") or 999)
+    return versions[0]["url"]
+
+
+def _ig_ext(data: bytes, kind: str) -> str:
+    if kind == "video":
+        return ".mp4"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return ".jpg"
+
+
+def download_instagram_public(url: str, dest_dir: Path) -> tuple[list[tuple[Path, str]], str]:
+    """Fotos públicas de Instagram (y videos de carrusel) sin cookies.
+
+    Lee la página pública de la publicación y toma las imágenes en alta
+    resolución (o los videos) de los datos incrustados.
+    """
+    shortcode = instagram_shortcode(url)
+    if not shortcode:
+        raise RuntimeError("enlace de Instagram no reconocido")
+    page = _safe_fetch(
+        f"https://www.instagram.com/p/{shortcode}/",
+        ("instagram.com",),
+        IG_PAGE_MAX_BYTES,
+    ).decode("utf-8", "replace")
+    media = _find_ig_media(page, shortcode)
+    if media is None:
+        raise RuntimeError("no encontré la publicación pública de Instagram")
+    children = media.get("carousel_media") or [media]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    items: list[tuple[Path, str]] = []
+    cdn = ("cdninstagram.com", "fbcdn.net")
+    for i, child in enumerate(children, start=1):
+        if not isinstance(child, dict):
+            continue
+        video_url = _best_ig_video(child) if child.get("media_type") == 2 else None
+        kind = "video" if video_url else "photo"
+        media_url = video_url or _best_ig_image(child)
+        if not media_url:
+            continue
+        limit = MAX_BYTES if kind == "video" else IG_IMAGE_MAX_BYTES
+        try:
+            data = _safe_fetch(html.unescape(media_url), cdn, limit)
+        except Exception as exc:  # noqa: BLE001
+            log.info("Instagram público: falló un elemento: %s", describe_error(exc))
+            continue
+        if not data:
+            continue
+        if kind == "video" and len(data) > MAX_BYTES:
+            continue
+        path = dest_dir / f"{i:03d}_{shortcode}{_ig_ext(data, kind)}"
+        path.write_bytes(data)
+        items.append((path, kind))
+    if not items:
+        raise RuntimeError("no se descargaron archivos de la publicación de Instagram")
+    return items, ""
+
+
 def plan_download(url: str, dest_dir: Path) -> tuple[list[tuple[Path, str]], str]:
     """Devuelve ([(path, kind), ...], title). Prefiere gallery-dl; yt-dlp para video."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     gdl_files: list[Path] = []
     gdl_err: BaseException | None = None
-    gdl_dir = dest_dir / "gdl"
-    try:
-        gdl_files = download_with_gallery_dl(url, gdl_dir)
-    except Exception as exc:  # noqa: BLE001
-        gdl_err = exc
+    youtube = is_youtube(url)
+    if not youtube:
+        try:
+            gdl_files = download_with_gallery_dl(url, dest_dir / "gdl")
+        except Exception as exc:  # noqa: BLE001
+            gdl_err = exc
+            log.info("gallery-dl falló: %s", describe_error(exc))
 
     photos = [p for p in gdl_files if _media_kind(p) == "photo"]
     videos = [p for p in gdl_files if _media_kind(p) == "video"]
@@ -549,25 +866,29 @@ def plan_download(url: str, dest_dir: Path) -> tuple[list[tuple[Path, str]], str
     if len(videos) > 1:
         return [(p, "video") for p in videos], title
 
-    auth_hints = (
-        "401",
-        "unauthorized",
-        "login required",
-        "authentication",
-        "authrequired",
-        "logged in",
-        "cookies",
-    )
-    if gdl_err is not None and any(h in str(gdl_err).lower() for h in auth_hints):
-        raise gdl_err
-
+    # Aunque gallery-dl falle con 401/login/cookies, se prueba yt-dlp antes de rendirse.
+    yerr: BaseException | None = None
     try:
         path, title = download_video(url, dest_dir / "v")
         return [(path, "video")], title
-    except Exception as yerr:
-        if len(videos) == 1:
-            return [(videos[0], "video")], title
-        raise (gdl_err or yerr)
+    except Exception as exc:  # noqa: BLE001
+        yerr = exc
+        log.info("yt-dlp falló: %s", describe_error(exc))
+    if len(videos) == 1:
+        return [(videos[0], "video")], title
+
+    ig_err: BaseException | None = None
+    if is_instagram(url) and instagram_shortcode(url):
+        try:
+            return download_instagram_public(url, dest_dir / "ig")
+        except Exception as exc:  # noqa: BLE001
+            ig_err = exc
+            log.info("Instagram público falló: %s", describe_error(exc))
+
+    # Todos fallaron: se juntan los mensajes para que el aviso al usuario refleje
+    # la causa real (p. ej. privado / pide iniciar sesión).
+    detail = " | ".join(str(e) for e in (yerr, gdl_err, ig_err) if e is not None)
+    raise RuntimeError(detail or "No pude descargar ese enlace.")
 
 
 async def send_for_url(
@@ -590,7 +911,7 @@ async def send_for_url(
         else:
             await _send_media_items(message, chat, context, items, title)
     except Exception as exc:  # noqa: BLE001
-        log.info("Fallo al descargar: %s", type(exc).__name__)
+        log.info("Fallo al descargar %s: %s", host_of(url), describe_error(exc))
         msg = str(exc)
         if "50 MB" in msg:
             await message.reply_text(msg)
@@ -843,7 +1164,7 @@ async def on_audio_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         except TelegramError:
             pass
     except Exception as exc:  # noqa: BLE001
-        log.info("Fallo al extraer audio: %s", type(exc).__name__)
+        log.info("Fallo al extraer audio: %s", describe_error(exc))
         msg = str(exc)
         text = msg if "50 MB" in msg else human_error(exc)
         try:
@@ -1043,6 +1364,7 @@ def main() -> None:
             raise SystemExit("OWNER_ID debe ser un número entero") from exc
 
     TMP_DIR.mkdir(parents=True, exist_ok=True)
+    prepare_cookie_env()
     port = _env_port()
     listen = os.environ.get("LISTEN", "0.0.0.0").strip() or "0.0.0.0"
     public_url = _public_base_url()
