@@ -476,13 +476,47 @@ def download_audio(url: str, dest_dir: Path) -> tuple[Path, str]:
         }
     ]
     title = "audio"
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if isinstance(info, dict):
-            title = (info.get("title") or title)[:200]
-    mp3s = list(dest_dir.glob("*.mp3"))
-    path = max(mp3s, key=lambda p: p.stat().st_mtime) if mp3s else _newest_file(dest_dir)
+    path: Path | None = None
+    ytdlp_err: BaseException | None = None
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if isinstance(info, dict):
+                title = (info.get("title") or title)[:200]
+        mp3s = list(dest_dir.glob("*.mp3"))
+        path = max(mp3s, key=lambda p: p.stat().st_mtime) if mp3s else _newest_file(dest_dir)
+    except Exception as exc:  # noqa: BLE001
+        ytdlp_err = exc
+
+    if (path is None or not path.is_file()) and is_instagram(url) and instagram_shortcode(url):
+        items, ig_title = download_instagram_public(url, dest_dir / "ig")
+        ig_videos = [p for p, kind in items if kind == "video"]
+        if ig_videos:
+            out_mp3 = dest_dir / "instagram-audio.mp3"
+            proc = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    str(ig_videos[0]),
+                    "-vn",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "192k",
+                    str(out_mp3),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode == 0 and out_mp3.is_file():
+                path = out_mp3
+                title = (ig_title or title)[:200]
+
     if path is None or not path.is_file():
+        if ytdlp_err is not None:
+            raise ytdlp_err
         raise RuntimeError("no se pudo extraer el audio")
     if path.stat().st_size > MAX_BYTES:
         path.unlink(missing_ok=True)
@@ -943,6 +977,8 @@ async def send_for_url(
             await _send_single_video(message, chat, context, url, videos[0][0], title)
         else:
             await _send_media_items(message, chat, context, items, title)
+            if videos:
+                await _offer_audio_button(message, chat, url, title)
     except Exception as exc:  # noqa: BLE001
         log.info("Fallo al descargar %s: %s", host_of(url), describe_error(exc))
         msg = str(exc)
@@ -990,6 +1026,10 @@ async def _send_single_video(
             )
     except Exception:
         raise
+    await _offer_audio_button(message, chat, url, title)
+
+
+async def _offer_audio_button(message, chat, url: str, title: str) -> None:
     job_id = store_pending(url, title, chat.id)
     keyboard = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Audio MP3", callback_data=f"audio:{job_id}")]]

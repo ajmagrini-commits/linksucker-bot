@@ -276,3 +276,75 @@ class LoggingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_send_for_url_offers_audio_on_mixed_media_with_video(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    replies = []
+
+    class FakeStatus:
+        async def delete(self):
+            pass
+
+    class FakeMessage:
+        async def reply_text(self, text, reply_markup=None):
+            replies.append((text, reply_markup))
+            return FakeStatus()
+
+    async def fake_send_media_items(message, chat, context, items, title):
+        pass
+
+    async def fake_chat_action(*args, **kwargs):
+        pass
+
+    vid = tmp_path / "clip.mp4"
+    img = tmp_path / "cover.jpg"
+    vid.write_bytes(b"mp4")
+    img.write_bytes(b"jpg")
+
+    monkeypatch.setattr(bot, "TMP_DIR", tmp_path)
+    monkeypatch.setattr(bot, "plan_download", lambda url, work: ([(img, "photo"), (vid, "video")], "Demo"))
+    monkeypatch.setattr(bot, "_send_media_items", fake_send_media_items)
+
+    update = SimpleNamespace(message=FakeMessage(), effective_chat=SimpleNamespace(id=12345))
+    context = SimpleNamespace(bot=SimpleNamespace(send_chat_action=fake_chat_action))
+
+    asyncio.run(bot.send_for_url(update, context, "https://www.instagram.com/p/ABC123/"))
+    assert any(text == "¿También quiere el audio?" and markup is not None for text, markup in replies)
+
+
+def test_send_for_url_skips_audio_on_photos_only(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    replies = []
+
+    class FakeStatus:
+        async def delete(self):
+            pass
+
+    class FakeMessage:
+        async def reply_text(self, text, reply_markup=None):
+            replies.append((text, reply_markup))
+            return FakeStatus()
+
+    async def fake_send_media_items(message, chat, context, items, title):
+        pass
+
+    async def fake_chat_action(*args, **kwargs):
+        pass
+
+    img = tmp_path / "only.jpg"
+    img.write_bytes(b"jpg")
+
+    monkeypatch.setattr(bot, "TMP_DIR", tmp_path)
+    monkeypatch.setattr(bot, "plan_download", lambda url, work: ([(img, "photo")], "Foto"))
+    monkeypatch.setattr(bot, "_send_media_items", fake_send_media_items)
+
+    update = SimpleNamespace(message=FakeMessage(), effective_chat=SimpleNamespace(id=12345))
+    context = SimpleNamespace(bot=SimpleNamespace(send_chat_action=fake_chat_action))
+
+    asyncio.run(bot.send_for_url(update, context, "https://www.instagram.com/p/PHOTO1/"))
+    assert not any(text == "¿También quiere el audio?" for text, _ in replies)
