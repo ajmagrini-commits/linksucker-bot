@@ -49,3 +49,5 @@ En el plan gratis de Render no hace falta montar archivos: puede pegar el conten
 Si no hay variable en base64, se usa `COOKIES_PATH` o `cookies.txt` como antes. Para codificar: `base64 -w0 cookies.txt`.
 
 Instagram: si `gallery-dl` responde 401, se prueba `yt-dlp`; las fotos y carruseles públicos se obtienen después de la página pública, sin cookies. YouTube: se prefiere MP4 (H.264 + AAC) por debajo de unos 48 MB. Algunos videos de YouTube pueden pedir verificación anti-bot desde servidores; en ese caso ayudan las cookies de YouTube.
+
+Fotos y carruseles con audio: el bot ofrece «Audio MP3» cuando detecta una pista de audio en Instagram o en presentaciones de fotos de TikTok (también conserva el audio de fotos de Pinterest que descargue gallery-dl). Las fotos sin audio detectado no muestran ese botón. Instagram puede ocultar la música en el acceso anónimo; en ese caso pueden ayudar las cookies de Instagram.

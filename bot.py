@@ -10,6 +10,7 @@ import html
 import json
 import logging
 import os
+import shutil
 import signal
 import re
 import subprocess
@@ -21,6 +22,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
+import xml.etree.ElementTree as ET
 
 import yt_dlp
 from telegram import (
@@ -530,7 +532,15 @@ def cleanup_pending() -> None:
     now = time.time()
     expired = [k for k, v in PENDING.items() if now - v.get("ts", 0) > PENDING_TTL]
     for k in expired:
-        PENDING.pop(k, None)
+        _drop_pending(k)
+
+
+def _drop_pending(job_id: str) -> None:
+    job = PENDING.pop(job_id, None)
+    if job:
+        cached = (job.get("photo_audio") or {}).get("cached")
+        if cached:
+            Path(cached).unlink(missing_ok=True)
 
 
 def store_pending(url: str, title: str, chat_id: int) -> str:
@@ -690,6 +700,9 @@ def _collect_media_files(folder: Path) -> list[Path]:
             continue
         if path.name.startswith(".") or path.suffix.lower() in {".json", ".txt", ".part"}:
             continue
+        audio_file = _read_photo_audio(folder).get("file")
+        if audio_file and path.resolve() == (folder / audio_file).resolve():
+            continue
         if _media_kind(path) is None:
             continue
         if path.stat().st_size <= 0:
@@ -697,6 +710,265 @@ def _collect_media_files(folder: Path) -> list[Path]:
         files.append(path)
     files.sort(key=lambda p: (p.name, str(p)))
     return files
+
+
+def is_tiktok(url: str) -> bool:
+    host = host_of(url)
+    return any(host == d or host.endswith("." + d) for d in ("tiktok.com", "tiktokv.com"))
+
+
+IG_AUDIO_CDN = ("cdninstagram.com", "fbcdn.net")
+TIKTOK_AUDIO_CDN = (
+    "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com",
+    "tiktok.com", "tiktokv.com", "tiktokv.us", "tiktokv.eu",
+    "muscdn.com", "byteoversea.com", "ibytedtos.com", "ibyteimg.com",
+    "tiktokcdn.com.cn", "akamaized.net",
+)
+PHOTO_AUDIO_META = ".photo-audio.json"
+AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac"}
+
+
+def _audio_cdn(url: str) -> tuple[str, ...]:
+    if is_instagram(url):
+        return IG_AUDIO_CDN
+    if is_tiktok(url):
+        return TIKTOK_AUDIO_CDN
+    return ()
+
+
+def _valid_audio_url(value, suffixes: tuple[str, ...]) -> str | None:  # noqa: ANN001
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = html.unescape(value.strip())
+    try:
+        parts = urlparse(value)
+        if (
+            parts.scheme == "https"
+            and _host_allowed(parts.hostname, suffixes)
+            and not parts.username
+            and not parts.password
+            and parts.port in (None, 443)
+        ):
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+def _dash_audio_urls(manifest) -> list[str]:  # noqa: ANN001
+    """Instagram suele publicar cada pista DASH de audio como un archivo completo."""
+    if not isinstance(manifest, str) or not manifest.strip():
+        return []
+    root = None
+    for raw in (manifest, html.unescape(manifest)):
+        try:
+            root = ET.fromstring(raw)
+            break
+        except ET.ParseError:
+            continue
+    if root is None:
+        return []
+
+    def tag(el):  # noqa: ANN001, ANN202
+        return el.tag.rsplit("}", 1)[-1]
+
+    if any(tag(el) == "ContentProtection" for el in root.iter()):
+        return []
+    candidates: list[tuple[int, str]] = []
+    for period in root.iter():
+        if tag(period) != "Period":
+            continue
+        for adaptation in period:
+            if tag(adaptation) != "AdaptationSet":
+                continue
+            for representation in adaptation:
+                if tag(representation) != "Representation":
+                    continue
+                kind = (
+                    representation.get("contentType")
+                    or adaptation.get("contentType")
+                    or representation.get("mimeType")
+                    or adaptation.get("mimeType")
+                    or ""
+                )
+                codecs = representation.get("codecs") or adaptation.get("codecs") or ""
+                if not (kind == "audio" or kind.startswith("audio/") or
+                        (not kind and codecs.startswith(("mp4a", "opus")))):
+                    continue
+                for level in (representation, adaptation, period, root):
+                    bases = [el.text for el in level if tag(el) == "BaseURL" and el.text]
+                    urls = [u for b in bases if (u := _valid_audio_url(b, IG_AUDIO_CDN))]
+                    if urls:
+                        try:
+                            bandwidth = int(representation.get("bandwidth") or 0)
+                        except ValueError:
+                            bandwidth = 0
+                        candidates.extend((bandwidth, u) for u in urls)
+                        break
+    candidates.sort(key=lambda c: c[0], reverse=True)
+    return [u for _, u in candidates]
+
+
+def _ig_audio(media: dict) -> dict | None:
+    """Extrae solo pistas de audio explícitas de esta publicación y sus elementos."""
+    nodes = [media]
+    for key in ("carousel_media", "items"):
+        children = media.get(key)
+        if isinstance(children, list):
+            nodes.extend(c for c in children if isinstance(c, dict))
+    edges = media.get("edge_sidecar_to_children")
+    if isinstance(edges, dict) and isinstance(edges.get("edges"), list):
+        nodes.extend(
+            e["node"] for e in edges["edges"]
+            if isinstance(e, dict) and isinstance(e.get("node"), dict)
+        )
+
+    urls: list[str] = []
+    title = ""
+    music_keys = (
+        "music_metadata", "clips_metadata", "clips_music_attribution_info",
+        "music_info", "music_asset_info", "original_sound_info",
+        "story_music_stickers", "seo_original_audio",
+    )
+    for node in nodes:
+        direct = _valid_audio_url(node.get("audio_url"), IG_AUDIO_CDN)
+        if direct:
+            urls.append(direct)
+        for key in music_keys:
+            for d in _walk_dicts(node.get(key)):
+                found: list[str] = []
+                for field in (
+                    "progressive_download_url",
+                    "fast_start_progressive_download_url",
+                    "reactive_audio_download_url",
+                    "audio_url",
+                ):
+                    u = _valid_audio_url(d.get(field), IG_AUDIO_CDN)
+                    if u:
+                        found.append(u)
+                found.extend(_dash_audio_urls(d.get("dash_manifest")))
+                if found:
+                    urls.extend(found)
+                    if not title:
+                        name = d.get("title") or d.get("original_audio_title") or d.get("song_name")
+                        if isinstance(name, str):
+                            title = name[:200]
+    urls = list(dict.fromkeys(urls))
+    return {"urls": urls, "title": title} if urls else None
+
+
+def _write_photo_audio(folder: Path, audio: dict | None, checked: bool = False) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    data = dict(audio or {})
+    data["checked"] = checked
+    (folder / PHOTO_AUDIO_META).write_text(json.dumps(data), encoding="utf-8")
+
+
+def _read_photo_audio(folder: Path) -> dict:
+    try:
+        data = json.loads((folder / PHOTO_AUDIO_META).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _has_audio_stream(path: Path) -> bool:
+    try:
+        if not path.is_file() or not 0 < path.stat().st_size <= MAX_BYTES:
+            return False
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+                "-select_streams", "a:0", "-show_entries", "stream=index",
+                "-of", "csv=p=0", str(path),
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _run_gallery_with_audio(dest: str, args: list[str]) -> int:
+    """Ejecuta gallery-dl y registra el audio sin cambiar los archivos enviados."""
+    import atexit
+    import gallery_dl
+    from gallery_dl import job
+    from gallery_dl.extractor.instagram import InstagramExtractor
+
+    folder = Path(dest)
+    records: list[dict] = []
+    checked = False
+
+    def save() -> None:
+        chosen: dict = {}
+        for record in records:
+            if not chosen:
+                chosen = dict(record)
+            else:
+                chosen["urls"] = list(dict.fromkeys(
+                    (chosen.get("urls") or []) + (record.get("urls") or [])
+                ))
+                if not chosen.get("file") and record.get("file"):
+                    chosen["file"] = record["file"]
+        _write_photo_audio(folder, chosen, checked=checked)
+
+    original_parse = InstagramExtractor._parse_post
+
+    def parse_post(self, post):  # noqa: ANN001, ANN202
+        nonlocal checked
+        try:
+            audio = _ig_audio(post)
+            checked = True
+            if audio:
+                records.append(audio)
+                save()
+        except Exception:  # noqa: BLE001 — el audio es opcional
+            pass
+        return original_parse(self, post)
+
+    original_handle = job.DownloadJob.handle_url
+
+    def handle_url(self, url, kwdict):  # noqa: ANN001, ANN202
+        category = getattr(self.extractor, "category", "")
+        tiktok_audio = (
+            category == "tiktok"
+            and kwdict.get("type") == "audio"
+            and kwdict.get("post_type") == "image"
+        )
+        pinterest_audio = (
+            category == "pinterest"
+            and bool(kwdict.get("audio_url"))
+            and url == kwdict.get("audio_url")
+        )
+        result = original_handle(self, url, kwdict)
+        if tiktok_audio or pinterest_audio:
+            try:
+                record: dict = {"urls": [], "title": ""}
+                if tiktok_audio:
+                    music = kwdict.get("music") or {}
+                    audio_url = _valid_audio_url(url, TIKTOK_AUDIO_CDN)
+                    if audio_url:
+                        record["urls"] = [audio_url]
+                    if isinstance(music, dict) and isinstance(music.get("title"), str):
+                        record["title"] = music["title"][:200]
+                pathfmt = getattr(self, "pathfmt", None)
+                if pathfmt is not None and pathfmt.realpath:
+                    path = Path(pathfmt.realpath)
+                    if path.is_file() and path.resolve().is_relative_to(folder.resolve()):
+                        record["file"] = str(path.resolve().relative_to(folder.resolve()))
+                if record.get("file") or record["urls"]:
+                    records.append(record)
+                    save()
+            except Exception:  # noqa: BLE001
+                pass
+        return result
+
+    InstagramExtractor._parse_post = parse_post
+    job.DownloadJob.handle_url = handle_url
+    atexit.register(save)
+    sys.argv = ["gallery-dl", *args]
+    return gallery_dl.main() or 0
 
 
 def download_with_gallery_dl(url: str, dest_dir: Path) -> list[Path]:
@@ -723,6 +995,9 @@ def download_with_gallery_dl(url: str, dest_dir: Path) -> list[Path]:
     if cookie is not None:
         cmd.extend(["-C", str(cookie)])
     cmd.append(url)
+    host = host_of(url)
+    if is_instagram(url) or is_tiktok(url) or host.startswith("pinterest.") or ".pinterest." in host or host == "pin.it":
+        cmd = [sys.executable, str(BASE / "bot.py"), "--gallery-audio", str(dest_dir), *cmd[3:]]
     try:
         proc = subprocess.run(
             cmd,
@@ -881,6 +1156,8 @@ def download_instagram_public(url: str, dest_dir: Path) -> tuple[list[tuple[Path
     media = _find_ig_media(page, shortcode)
     if media is None:
         raise RuntimeError("no encontré la publicación pública de Instagram")
+    audio = _ig_page_audio(page, shortcode)
+    _write_photo_audio(dest_dir, audio, checked=True)
     children = media.get("carousel_media") or [media]
     dest_dir.mkdir(parents=True, exist_ok=True)
     items: list[tuple[Path, str]] = []
@@ -911,6 +1188,218 @@ def download_instagram_public(url: str, dest_dir: Path) -> tuple[list[tuple[Path
     return items, ""
 
 
+def _ig_page_audio(page: str, shortcode: str) -> dict | None:
+    for m in _IG_JSON_RE.finditer(page):
+        try:
+            blob = json.loads(m.group(1))
+        except ValueError:
+            continue
+        for d in _walk_dicts(blob):
+            if d.get("code") == shortcode or d.get("shortcode") == shortcode:
+                audio = _ig_audio(d)
+                if audio:
+                    return audio
+    return None
+
+
+def _instagram_audio_ytdlp(url: str) -> dict | None:
+    """Lee los metadatos originales de Instagram, también con cookies configuradas."""
+    from yt_dlp.extractor.instagram import InstagramIE
+
+    shortcode = instagram_shortcode(url)
+    if not shortcode:
+        return None
+    captured: list[dict] = []
+
+    class CaptureInstagram(InstagramIE):
+        def _extract_product(self, product_info, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+            product = product_info[0] if isinstance(product_info, list) and product_info else product_info
+            if isinstance(product, dict) and (
+                not product.get("code") or product.get("code") == shortcode
+            ):
+                audio = _ig_audio(product)
+                if audio:
+                    captured.append(audio)
+            return super()._extract_product(product_info, *args, **kwargs)
+
+    opts = ytdlp_opts("", url)
+    opts.update({"retries": 0, "extractor_retries": 0, "socket_timeout": 15})
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ie = CaptureInstagram(ydl)
+            ie.initialize()
+            ie._real_extract(f"https://www.instagram.com/p/{shortcode}/")
+    except Exception as exc:  # noqa: BLE001
+        if not captured:
+            log.info("No se pudo consultar el audio de Instagram: %s", describe_error(exc))
+    return captured[0] if captured else None
+
+
+def _gallery_photo_audio(url: str, folder: Path) -> dict | None:
+    data = _read_photo_audio(folder)
+    file = data.get("file")
+    if isinstance(file, str) and file:
+        path = (folder / file).resolve()
+        if path.is_relative_to(folder.resolve()) and _has_audio_stream(path):
+            return {
+                "urls": data.get("urls") or [],
+                "title": data.get("title") or "",
+                "file": str(path),
+            }
+    if is_tiktok(url) and folder.exists():
+        for path in sorted(folder.rglob("*")):
+            if (
+                path.is_file()
+                and not path.name.startswith(".")
+                and path.suffix.lower() in AUDIO_EXTS
+                and _has_audio_stream(path)
+            ):
+                return {
+                    "urls": data.get("urls") or [],
+                    "title": data.get("title") or "",
+                    "file": str(path.resolve()),
+                }
+    suffixes = _audio_cdn(url)
+    urls = [u for raw in (data.get("urls") or []) if (u := _valid_audio_url(raw, suffixes))]
+    if urls:
+        return {"urls": urls, "title": data.get("title") or ""}
+    return None
+
+
+def _prepare_photo_audio(url: str, dest_dir: Path, source: str) -> None:
+    """Guarda la información del audio de una publicación de fotos, si existe."""
+    try:
+        folder = dest_dir / source
+        if source == "gdl":
+            audio = _gallery_photo_audio(url, folder)
+        else:
+            data = _read_photo_audio(folder)
+            urls = [
+                u for raw in (data.get("urls") or [])
+                if (u := _valid_audio_url(raw, _audio_cdn(url)))
+            ]
+            audio = {"urls": urls, "title": data.get("title") or ""} if urls else None
+
+        if not audio and is_instagram(url) and instagram_shortcode(url):
+            # La página pública anónima suele omitir la música. Con cookies,
+            # se consulta la API autenticada mediante yt-dlp.
+            if cookies_for(url) is not None:
+                audio = _instagram_audio_ytdlp(url)
+        if audio:
+            _write_photo_audio(dest_dir, audio, checked=True)
+    except Exception as exc:  # noqa: BLE001 — nunca impedir el envío de las fotos
+        log.info("No se pudo detectar el audio de las fotos: %s", describe_error(exc))
+
+
+def _refresh_photo_audio(url: str) -> dict | None:
+    if is_instagram(url) and instagram_shortcode(url):
+        shortcode = instagram_shortcode(url)
+        try:
+            page = _safe_fetch(
+                f"https://www.instagram.com/p/{shortcode}/",
+                ("instagram.com",), IG_PAGE_MAX_BYTES,
+            ).decode("utf-8", "replace")
+            audio = _ig_page_audio(page, shortcode or "")
+            if audio:
+                return audio
+        except Exception as exc:  # noqa: BLE001
+            log.info("No se pudo renovar el audio público: %s", describe_error(exc))
+        if cookies_for(url) is not None:
+            return _instagram_audio_ytdlp(url)
+    return None
+
+
+def _convert_photo_audio(src: Path, dest_dir: Path) -> Path:
+    out = dest_dir / "photo-audio.mp3"
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-y", "-protocol_whitelist", "file,pipe",
+            "-i", str(src), "-map", "0:a:0", "-vn",
+            "-c:a", "libmp3lame", "-b:a", "192k", str(out),
+        ],
+        capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+        out.unlink(missing_ok=True)
+        raise RuntimeError("no se pudo extraer el audio")
+    if out.stat().st_size > MAX_BYTES:
+        out.unlink(missing_ok=True)
+        raise RuntimeError("El audio pesa más de 50 MB, el límite de Telegram para bots.")
+    return out
+
+
+def download_photo_audio(
+    url: str, dest_dir: Path, audio: dict, title: str = ""
+) -> tuple[Path, str]:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    result_title = (audio.get("title") or title or "audio")[:200]
+    last_err: BaseException | None = None
+
+    cached = audio.get("cached")
+    if cached and Path(cached).is_file():
+        try:
+            return _convert_photo_audio(Path(cached), dest_dir), result_title
+        except RuntimeError as exc:
+            if "50 MB" in str(exc):
+                raise
+            last_err = exc
+
+    tried: set[str] = set()
+
+    def try_urls(urls: list[str]) -> Path | None:
+        nonlocal last_err
+        for raw in urls:
+            media_url = _valid_audio_url(raw, _audio_cdn(url))
+            if not media_url or media_url in tried:
+                continue
+            tried.add(media_url)
+            src = dest_dir / "photo-audio-source"
+            try:
+                data = _safe_fetch(media_url, _audio_cdn(url), MAX_BYTES)
+                if not data:
+                    raise RuntimeError("no se pudo extraer el audio")
+                src.write_bytes(data)
+                return _convert_photo_audio(src, dest_dir)
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, RuntimeError) and "50 MB" in str(exc):
+                    raise
+                last_err = exc
+            finally:
+                src.unlink(missing_ok=True)
+        return None
+
+    path = try_urls(audio.get("urls") or [])
+    if path is not None:
+        return path, result_title
+
+    refreshed = _refresh_photo_audio(url)
+    if refreshed:
+        path = try_urls(refreshed.get("urls") or [])
+        if path is not None:
+            return path, (refreshed.get("title") or result_title)[:200]
+
+    # Renovar mediante gallery-dl si el audio se descargó junto a las fotos.
+    if is_tiktok(url) or (is_instagram(url) and cookies_for(url) is not None) or not _audio_cdn(url):
+        with tempfile.TemporaryDirectory(prefix="refresh-", dir=dest_dir) as tmp:
+            folder = Path(tmp)
+            try:
+                download_with_gallery_dl(url, folder)
+            except Exception as exc:  # noqa: BLE001
+                last_err = last_err or exc
+            fresh = _gallery_photo_audio(url, folder)
+            if fresh:
+                if fresh.get("file"):
+                    return (
+                        _convert_photo_audio(Path(fresh["file"]), dest_dir),
+                        (fresh.get("title") or result_title)[:200],
+                    )
+                path = try_urls(fresh.get("urls") or [])
+                if path is not None:
+                    return path, (fresh.get("title") or result_title)[:200]
+
+    raise last_err or RuntimeError("no se pudo extraer el audio")
+
+
 def plan_download(url: str, dest_dir: Path) -> tuple[list[tuple[Path, str]], str]:
     """Devuelve ([(path, kind), ...], title). Prefiere gallery-dl; yt-dlp para video."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -929,6 +1418,8 @@ def plan_download(url: str, dest_dir: Path) -> tuple[list[tuple[Path, str]], str
     title = ""
     if photos:
         items = [(p, _media_kind(p) or "photo") for p in gdl_files if _media_kind(p)]
+        if not videos:
+            _prepare_photo_audio(url, dest_dir, "gdl")
         return items, title
     if len(videos) > 1:
         return [(p, "video") for p in videos], title
@@ -947,7 +1438,10 @@ def plan_download(url: str, dest_dir: Path) -> tuple[list[tuple[Path, str]], str
     ig_err: BaseException | None = None
     if is_instagram(url) and instagram_shortcode(url):
         try:
-            return download_instagram_public(url, dest_dir / "ig")
+            result = download_instagram_public(url, dest_dir / "ig")
+            if any(k == "photo" for _, k in result[0]) and not any(k == "video" for _, k in result[0]):
+                _prepare_photo_audio(url, dest_dir, "ig")
+            return result
         except Exception as exc:  # noqa: BLE001
             ig_err = exc
             log.info("Instagram público falló: %s", describe_error(exc))
@@ -979,6 +1473,10 @@ async def send_for_url(
             await _send_media_items(message, chat, context, items, title)
             if videos:
                 await _offer_audio_button(message, chat, url, title)
+            elif photos:
+                audio = _read_photo_audio(work)
+                if audio.get("urls") or audio.get("file"):
+                    await _offer_audio_button(message, chat, url, title, photo_audio=audio)
     except Exception as exc:  # noqa: BLE001
         log.info("Fallo al descargar %s: %s", host_of(url), describe_error(exc))
         msg = str(exc)
@@ -1029,12 +1527,29 @@ async def _send_single_video(
     await _offer_audio_button(message, chat, url, title)
 
 
-async def _offer_audio_button(message, chat, url: str, title: str) -> None:
+async def _offer_audio_button(
+    message, chat, url: str, title: str, photo_audio: dict | None = None
+) -> None:
     job_id = store_pending(url, title, chat.id)
     keyboard = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Audio MP3", callback_data=f"audio:{job_id}")]]
     )
-    await message.reply_text("¿También quiere el audio?", reply_markup=keyboard)
+    try:
+        if photo_audio:
+            saved = {
+                "urls": list(photo_audio.get("urls") or []),
+                "title": photo_audio.get("title") or "",
+            }
+            PENDING[job_id]["photo_audio"] = saved
+            file = photo_audio.get("file")
+            if file and Path(file).is_file():
+                cached = TMP_DIR / f"pending-audio-{job_id}"
+                saved["cached"] = str(cached)
+                shutil.copyfile(file, cached)
+        await message.reply_text("¿También quiere el audio?", reply_markup=keyboard)
+    except Exception:
+        _drop_pending(job_id)
+        raise
 
 
 async def _send_media_items(
@@ -1222,7 +1737,12 @@ async def on_audio_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     path = None
     try:
         await context.bot.send_chat_action(chat_id=chat.id, action=ChatAction.UPLOAD_DOCUMENT)
-        path, title = await asyncio.to_thread(download_audio, job["url"], work)
+        if job.get("photo_audio"):
+            path, title = await asyncio.to_thread(
+                download_photo_audio, job["url"], work, job["photo_audio"], job.get("title") or ""
+            )
+        else:
+            path, title = await asyncio.to_thread(download_audio, job["url"], work)
         await context.bot.send_audio(
             chat_id=chat.id,
             audio=str(path),
@@ -1231,7 +1751,7 @@ async def on_audio_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             read_timeout=180,
             connect_timeout=60,
         )
-        PENDING.pop(job_id, None)
+        _drop_pending(job_id)
         try:
             await query.edit_message_text("Listo, aquí está el audio.")
         except TelegramError:
@@ -1479,4 +1999,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 2 and sys.argv[1] == "--gallery-audio":
+        raise SystemExit(_run_gallery_with_audio(sys.argv[2], sys.argv[3:]))
     main()
